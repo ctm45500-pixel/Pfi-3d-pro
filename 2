@@ -1,0 +1,202 @@
+import express from 'express';
+import { createServer } from 'http';
+import { Server } from 'socket.io';
+import { fileURLToPath } from 'url';
+import { dirname, join } from 'path';
+import fs from 'fs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const app = express();
+const server = createServer(app);
+const io = new Server(server, { cors: { origin: '*' } });
+
+const actionCards = [
+  {id:1,type:'action',text:'Mimez un pré-job briefing'},
+  {id:2,type:'action',text:'Un collègue arrive en retard. Expliquez'},
+  {id:3,type:'action',text:'Un membre ne comprend pas son rôle'},
+  {id:4,type:'action',text:'L\'équipe veut commencer sans briefing'},
+  {id:5,type:'action',text:'Alarme → minute d\'arrêt'}
+];
+const qcmCards = [
+  {id:41,type:'qcm',question:'Quand faire une minute d\'arrêt ?',choices:['Avant tâche','Imprévu','Toutes les h','Jamais'],answer:1},
+  {id:42,type:'qcm',question:'Que signifie PFI ?',choices:['Proc Formation','Pratiques Fiabilisation','Plan Fin Inter','Problème Fonctionnement'],answer:1}
+];
+const fullDeck = [...actionCards,...qcmCards].sort(()=>Math.random()-0.5);
+
+const rooms = {};
+function makeCode(){ return Math.random().toString(36).substring(2,6).toUpperCase(); }
+
+app.use(express.static(join(__dirname,'public')));
+
+io.on('connection', socket => {
+  socket.on('createRoom',()=>{
+    const code = makeCode();
+    rooms[code] = {players:[],deck:[...fullDeck],current:null};
+    socket.join(code);
+    rooms[code].players.push({id:socket.id,name:'',role:null,pos:0});
+    socket.emit('roomCreated',code);
+  });
+  socket.on('joinRoom',({code,name})=>{
+    code = code.toUpperCase();
+    if(!rooms[code]) return socket.emit('err','Code invalide');
+    if(rooms[code].players.length>=4) return socket.emit('err','Salle pleine');
+    socket.join(code);
+    const roles = ['Électricien','Pilote procédé','Chef équipe','QA'];
+    const used = rooms[code].players.map(p=>p.role);
+    const avail = roles.filter(r=>!used.includes(r));
+    const role = avail.length?avail[0]:roles[Math.floor(Math.random()*4)];
+    rooms[code].players.push({id:socket.id,name,role,pos:0});
+    io.to(code).emit('players',rooms[code].players);
+  });
+  socket.on('rollDice',()=>{
+    const code = getRoom(socket.id);
+    if(!code) return;
+    const dice = 1+Math.floor(Math.random()*6);
+    io.to(code).emit('diceRolled',dice);
+  });
+  socket.on('drawCard',()=>{
+    const code = getRoom(socket.id);
+    if(!code) return;
+    const room = rooms[code];
+    if(room.deck.length===0) return io.to(code).emit('deckEmpty');
+    const card = room.deck.pop();
+    room.current = card;
+    io.to(code).emit('cardDrawn',card);
+  });
+  socket.on('answerQcm',({correct})=>{
+    const code = getRoom(socket.id);
+    io.to(code).emit('qcmAnswered',correct);
+  });
+  socket.on('movePawn',({id,steps})=>{
+    const code = getRoom(socket.id);
+    const p = rooms[code].players.find(x=>x.id===id);
+    p.pos = Math.max(0,Math.min(35,p.pos+steps));
+    io.to(code).emit('pawnMoved',rooms[code].players);
+    if(p.pos===35) io.to(code).emit('winner',p.id);
+  });
+  socket.on('disconnect',()=>{
+    for(const c in rooms){
+      rooms[c].players = rooms[c].players.filter(pl=>pl.id!==socket.id);
+      io.to(c).emit('players',rooms[c].players);
+      if(rooms[c].players.length===0) delete rooms[c];
+    }
+  });
+  function getRoom(id){ for(const c in rooms) if(rooms[c].players.some(p=>p.id===id)) return c; return null; }
+});
+
+const clientHTML = `
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <title>PFI 3D Pro</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>body{margin:0;background:#111;color:#fff;font-family:Arial,Helvetica,sans-serif;}</style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="./client.js"></script>
+</body>
+</html>
+`;
+
+const clientJS = `
+import React from 'https://esm.sh/react@18.2.0';
+import ReactDOM from 'https://esm.sh/react-dom@18.2.0';
+import { Canvas } from 'https://esm.sh/@react-three/fiber@8.15.11';
+import { OrbitControls, Text, Html } from 'https://esm.sh/@react-three/drei@9.88.13';
+import { io } from 'https://esm.sh/socket.io-client@4.7.5';
+
+const socket = io();
+const store = {
+  connected:false, roomCode:null, players:[], deckCount:10, currentCard:null, qcmOpen:false, dice:1, winner:null,
+  init(){
+    socket.on('connect',()=>this.connected=true);
+    socket.on('roomCreated',c=>this.roomCode=c);
+    socket.on('players',p=>this.players=p);
+    socket.on('cardDrawn',c=>{ this.currentCard=c; this.deckCount--; if(c.type==='qcm') this.qcmOpen=true; });
+    socket.on('diceRolled',d=>this.dice=d);
+    socket.on('winner',id=>this.winner=id);
+  },
+  createRoom:()=>socket.emit('createRoom'),
+  joinRoom:(code,name)=>socket.emit('joinRoom',{code,name}),
+  rollDice:()=>socket.emit('rollDice'),
+  drawCard:()=>socket.emit('drawCard'),
+  answerQcm:(ok)=>{ socket.emit('answerQcm',{correct:ok}); this.qcmOpen=false; },
+  movePawn:(id,steps)=>socket.emit('movePawn',{id,steps})
+};
+socket.on('pawnMoved',list=>store.players=list);
+store.init();
+
+function App(){
+  const [s, setS] = React.useState(store);
+  React.useEffect(()=>{ const h = ()=>setS({...store}); socket.onAny(h); return ()=>socket.offAny(h); },[]);
+
+  const join = e=>{ if(e.key==='Enter') store.joinRoom(e.target.value,'Joueur'); };
+
+  return (
+    <>
+      <div style={{position:'absolute',top:10,left:10,zIndex:999,color:'white'}}>
+        {!s.connected && <div>Connexion...</div>}
+        {s.connected && !s.roomCode && (
+          <>
+            <button onClick={store.createRoom}>Créer session</button><br/>
+            <input placeholder="CODE" onKeyDown={join} />
+          </>
+        )}
+        {s.roomCode && (
+          <>
+            <div>Code : <b>{s.roomCode}</b></div>
+            <div>Joueurs : {s.players.map(p=>p.role||'...').join(' | ')}</div>
+            <button onClick={store.rollDice}>Lancer dé ({s.dice})</button>
+            <button onClick={store.drawCard}>Piocher ({s.deckCount})</button>
+          </>
+        )}
+      </div>
+
+      <Canvas camera={{position:[0,8,12],fov:50}}>
+        <ambientLight intensity={0.4} />
+        <directionalLight position={[5,10,5]} intensity={1} />
+        <group rotation={[-Math.PI/2,0,0]}>
+          {Array.from({length:36}).map((_,i)=>{
+            const ang = (i/36)*Math.PI*2;
+            const x = Math.cos(ang)*5, z = Math.sin(ang)*5;
+            return (
+              <mesh key={i} position={[x,0,z]} onClick={()=>store.movePawn(socket.id,s.dice)}>
+                <boxGeometry args={[1,0.1,1]} />
+                <meshStandardMaterial color={['#74b9ff','#ff6b6b'][i%2]} />
+                <Text rotation={[Math.PI/2,0,0]} position={[0,0.06,0]} fontSize={0.3} color="white">{i+1}</Text>
+              </mesh>
+            );
+          })}
+          {s.players.map((p,i)=>(
+            <mesh key={p.id} position={[Math.cos((p.pos/36)*Math.PI*2)*5,0.2,Math.sin((p.pos/36)*Math.PI*2)*5]}>
+              <sphereGeometry args={[0.2]} />
+              <meshStandardMaterial color={['#e74c3c','#2ecc71','#f39c12','#9b59b6'][i]} />
+            </mesh>
+          ))}
+        </group>
+        <OrbitControls enablePan={false} maxPolarAngle={Math.PI/2.2} />
+      </Canvas>
+
+      {s.qcmOpen && s.currentCard && (
+        <div style={{position:'absolute',top:'50%',left:'50%',transform:'translate(-50%,-50%)',background:'white',color:'black',padding:'20px',borderRadius:'10px'}}>
+          <h3>{s.currentCard.question}</h3>
+          {s.currentCard.choices.map((c,i)=>(
+            <button key={i} onClick={()=>store.answerQcm(i===s.currentCard.answer)}>{c}</button>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+ReactDOM.render(<App />, document.getElementById('root'));
+`;
+
+if(!fs.existsSync('public')) fs.mkdirSync('public');
+fs.writeFileSync('public/index.html', clientHTML);
+fs.writeFileSync('public/client.js', clientJS);
+
+const PORT = process.env.PORT || 3001;
+server.listen(PORT, () => console.log('🚀 PFI 3D Pro ready on port', PORT));
